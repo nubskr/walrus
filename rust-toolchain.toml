@@ -1,0 +1,3 @@
+[toolchain]
+# Keep in sync with the builder image in distributed-walrus/Dockerfile.
+channel = "1.100.1"

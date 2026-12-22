@@ -22,7 +22,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install # version comes from rust-toolchain.toml
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -51,7 +51,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install # version comes from rust-toolchain.toml
 
       - name: Cache cargo registry
         uses: actions/cache@v4
@@ -80,7 +80,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        run: rustup toolchain install # version comes from rust-toolchain.toml
 
       - name: Cache cargo registry
         uses: actions/cache@v4
