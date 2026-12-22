@@ -249,6 +249,9 @@ impl Walrus {
                         }
                     }
                 }
+            } else if tail_snapshot.0 == active_block.id {
+                // Already tracking this block in memory; persistence is decided after the read
+                persisted_tail = Some(tail_snapshot);
             } else {
                 // No persisted tail; init at current active block start
                 persisted_tail = Some((active_block.id, 0));

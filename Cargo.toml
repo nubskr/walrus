@@ -26,6 +26,7 @@ rkyv = { version = "0.7", features = ["validation"] }
 rkyv_derive = "0.7"
 bytecheck = "0.6"
 tracing = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7.10"

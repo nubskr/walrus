@@ -60,16 +60,11 @@ impl Block {
             ));
         }
 
-        let mut meta_buffer = vec![0u8; PREFIX_META_SIZE];
-        // Store actual length in first 2 bytes (little endian)
-        meta_buffer[0] = (meta_bytes.len() & 0xFF) as u8;
-        meta_buffer[1] = ((meta_bytes.len() >> 8) & 0xFF) as u8;
-        // Copy actual metadata starting at byte 2
-        meta_buffer[2..2 + meta_bytes.len()].copy_from_slice(&meta_bytes);
-
-        // Combine and write
+        // Length prefix (2 bytes, little endian), metadata, zero padding, then data
         let mut combined = Vec::with_capacity(PREFIX_META_SIZE + data.len());
-        combined.extend_from_slice(&meta_buffer);
+        combined.extend_from_slice(&(meta_bytes.len() as u16).to_le_bytes());
+        combined.extend_from_slice(&meta_bytes);
+        combined.resize(PREFIX_META_SIZE, 0);
         combined.extend_from_slice(data);
 
         let file_offset = self.offset + in_block_offset;

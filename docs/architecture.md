@@ -58,7 +58,7 @@ flowchart TD
   becomes *sealed* when the writer advances to the next block; sealed blocks are
   appended to the reader chain.
 - **Metadata prefix**: Every entry stores a 64-byte metadata prefix containing
-  the owning topic, payload size, and checksum (FNV-1a).
+  the owning topic, payload size, and checksum (XXH3-64).
 - **Index files**: `<topic>_index.db` stores the reader cursor so AtLeastOnce
   consumers can resume after restart.
 

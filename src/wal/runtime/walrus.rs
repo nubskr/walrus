@@ -6,6 +6,7 @@ use crate::wal::paths::WalPathManager;
 use crate::wal::storage::{SharedMmapKeeper, set_fsync_schedule};
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
@@ -31,7 +32,7 @@ pub struct Walrus {
     pub(super) paths: Arc<WalPathManager>,
     topic_clean_tracker: Arc<TopicCleanTracker>,
     pub(super) writers: RwLock<HashMap<String, Arc<Writer>>>,
-    topic_entry_counts: RwLock<HashMap<String, u64>>,
+    topic_entry_counts: RwLock<HashMap<String, AtomicU64>>,
     pub(super) read_consistency: ReadConsistency,
     pub(super) fsync_schedule: FsyncSchedule,
 }
@@ -130,14 +131,18 @@ impl Walrus {
         self.topic_entry_counts
             .read()
             .ok()
-            .and_then(|m| m.get(topic).copied())
+            .and_then(|m| m.get(topic).map(|c| c.load(Ordering::Relaxed)))
             .unwrap_or(0)
     }
 
     pub fn get_topic_entry_counts(&self) -> HashMap<String, u64> {
         self.topic_entry_counts
             .read()
-            .map(|m| m.clone())
+            .map(|m| {
+                m.iter()
+                    .map(|(k, c)| (k.clone(), c.load(Ordering::Relaxed)))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -182,24 +187,32 @@ impl Walrus {
         self.topic_clean_tracker.force_flush_for_test()
     }
 
+    fn update_topic_entry_count(&self, topic: &str, f: impl Fn(u64) -> u64) {
+        // Fast path: known topics only need the shared lock
+        if let Ok(guard) = self.topic_entry_counts.read() {
+            if let Some(count) = guard.get(topic) {
+                count.update(Ordering::Relaxed, Ordering::Relaxed, f);
+                return;
+            }
+        }
+        if let Ok(mut guard) = self.topic_entry_counts.write() {
+            let count = guard.entry(topic.to_string()).or_default().get_mut();
+            *count = f(*count);
+        }
+    }
+
     pub(super) fn increment_topic_entry_count(&self, topic: &str, delta: u64) {
         if delta == 0 {
             return;
         }
-        if let Ok(mut guard) = self.topic_entry_counts.write() {
-            let entry = guard.entry(topic.to_string()).or_insert(0);
-            *entry = entry.saturating_add(delta);
-        }
+        self.update_topic_entry_count(topic, |c| c.saturating_add(delta));
     }
 
     pub(super) fn decrement_topic_entry_count(&self, topic: &str, delta: u64) {
         if delta == 0 {
             return;
         }
-        if let Ok(mut guard) = self.topic_entry_counts.write() {
-            let entry = guard.entry(topic.to_string()).or_insert(0);
-            *entry = entry.saturating_sub(delta);
-        }
+        self.update_topic_entry_count(topic, |c| c.saturating_sub(delta));
     }
 
     pub(super) fn get_or_create_writer(&self, col_name: &str) -> std::io::Result<Arc<Writer>> {
@@ -543,7 +556,10 @@ impl Walrus {
         }
 
         if let Ok(mut guard) = self.topic_entry_counts.write() {
-            *guard = counts;
+            *guard = counts
+                .into_iter()
+                .map(|(topic, count)| (topic, AtomicU64::new(count)))
+                .collect();
         }
 
         Ok(())

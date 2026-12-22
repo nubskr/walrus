@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
@@ -15,10 +16,15 @@ pub fn disable_fd_backend() {
     USE_FD_BACKEND.store(false, Ordering::Relaxed);
 }
 
+// Read once: this is checked several times per operation, and env lookups take a
+// process-wide lock and allocate.
+pub(crate) static DEBUG_ENABLED: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("WALRUS_QUIET").is_err());
+
 // Macro to conditionally print debug messages
 macro_rules! debug_print {
     ($($arg:tt)*) => {
-        if std::env::var("WALRUS_QUIET").is_err() {
+        if *$crate::wal::config::DEBUG_ENABLED {
             println!($($arg)*);
         }
     };
@@ -68,15 +74,7 @@ pub(crate) fn now_millis_str() -> String {
 }
 
 pub(crate) fn checksum64(data: &[u8]) -> u64 {
-    // FNV-1a 64-bit checksum
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x00000100000001B3;
-    let mut hash = FNV_OFFSET;
-    for &b in data {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+    xxhash_rust::xxh3::xxh3_64(data)
 }
 
 pub(crate) fn wal_data_dir() -> PathBuf {
