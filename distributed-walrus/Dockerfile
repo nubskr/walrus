@@ -1,14 +1,13 @@
-FROM rust:1.84-slim-bookworm as builder
+FROM rust:1.100.1-slim-bookworm as builder
 WORKDIR /app
 
 # Bring in the full workspace so path dependencies resolve.
 RUN apt-get update && apt-get install -y build-essential pkg-config cmake clang && rm -rf /var/lib/apt/lists/*
-RUN rustup toolchain install nightly && rustup default nightly
 COPY . .
 
 # Build the distributed-walrus binary.
 WORKDIR /app/distributed-walrus
-RUN cargo +nightly -Zunstable-options build --release
+RUN cargo build --release
 
 # Runtime image
 FROM debian:bookworm-slim
