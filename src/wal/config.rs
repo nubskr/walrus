@@ -16,8 +16,6 @@ pub fn disable_fd_backend() {
     USE_FD_BACKEND.store(false, Ordering::Relaxed);
 }
 
-// Read once: this is checked several times per operation, and env lookups take a
-// process-wide lock and allocate.
 pub(crate) static DEBUG_ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var("WALRUS_QUIET").is_err());
 

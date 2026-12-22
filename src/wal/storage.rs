@@ -2,8 +2,9 @@ use crate::wal::config::{FsyncSchedule, USE_FD_BACKEND};
 use memmap2::MmapMut;
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
+use std::time::SystemTime;
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -59,6 +60,7 @@ impl FdBackend {
 
 #[derive(Debug)]
 pub(crate) enum StorageImpl {
+    // mmap to be depricated in the future
     Mmap(MmapMut),
     Fd(FdBackend),
 }
@@ -138,19 +140,29 @@ fn create_storage_impl(path: &str) -> std::io::Result<StorageImpl> {
 #[derive(Debug)]
 pub(crate) struct SharedMmap {
     storage: StorageImpl,
+    last_touched_at: AtomicU64,
 }
 
 // SAFETY: `SharedMmap` provides interior mutability only via methods that
-// enforce bounds; the underlying storage supports concurrent reads and
-// explicit flushes.
+// enforce bounds and perform atomic timestamp updates; the underlying
+// storage supports concurrent reads and explicit flushes.
 unsafe impl Sync for SharedMmap {}
-// SAFETY: The struct holds storage that is safe to move between threads.
+// SAFETY: The struct holds storage that is safe to move between threads;
+// timestamps are atomics, so sending is sound.
 unsafe impl Send for SharedMmap {}
 
 impl SharedMmap {
     pub(crate) fn new(path: &str) -> std::io::Result<Arc<Self>> {
         let storage = create_storage_impl(path)?;
-        Ok(Arc::new(Self { storage }))
+
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_else(|_| std::time::Duration::from_secs(0))
+            .as_millis() as u64;
+        Ok(Arc::new(Self {
+            storage,
+            last_touched_at: AtomicU64::new(now_ms),
+        }))
     }
 
     pub(crate) fn write(&self, offset: usize, data: &[u8]) {
@@ -159,6 +171,12 @@ impl SharedMmap {
         debug_assert!(self.storage.len() - offset >= data.len());
 
         self.storage.write(offset, data);
+
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_else(|_| std::time::Duration::from_secs(0))
+            .as_millis() as u64;
+        self.last_touched_at.store(now_ms, Ordering::Relaxed);
     }
 
     pub(crate) fn read(&self, offset: usize, dest: &mut [u8]) {

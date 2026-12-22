@@ -6,7 +6,7 @@ use crate::wal::paths::WalPathManager;
 use crate::wal::storage::{SharedMmapKeeper, set_fsync_schedule};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
@@ -131,18 +131,14 @@ impl Walrus {
         self.topic_entry_counts
             .read()
             .ok()
-            .and_then(|m| m.get(topic).map(|c| c.load(Ordering::Relaxed)))
+            .and_then(|m| m.get(topic).map(|c| c.load(Relaxed)))
             .unwrap_or(0)
     }
 
     pub fn get_topic_entry_counts(&self) -> HashMap<String, u64> {
         self.topic_entry_counts
             .read()
-            .map(|m| {
-                m.iter()
-                    .map(|(k, c)| (k.clone(), c.load(Ordering::Relaxed)))
-                    .collect()
-            })
+            .map(|m| m.iter().map(|(k, c)| (k.clone(), c.load(Relaxed))).collect())
             .unwrap_or_default()
     }
 
@@ -188,17 +184,13 @@ impl Walrus {
     }
 
     fn update_topic_entry_count(&self, topic: &str, f: impl Fn(u64) -> u64) {
-        // Fast path: known topics only need the shared lock
-        if let Ok(guard) = self.topic_entry_counts.read() {
-            if let Some(count) = guard.get(topic) {
-                count.update(Ordering::Relaxed, Ordering::Relaxed, f);
-                return;
-            }
+        if let Some(count) = self.topic_entry_counts.read().unwrap().get(topic) {
+            count.update(Relaxed, Relaxed, f);
+            return;
         }
-        if let Ok(mut guard) = self.topic_entry_counts.write() {
-            let count = guard.entry(topic.to_string()).or_default().get_mut();
-            *count = f(*count);
-        }
+        let mut counts = self.topic_entry_counts.write().unwrap();
+        let count = counts.entry(topic.to_string()).or_default();
+        count.update(Relaxed, Relaxed, f);
     }
 
     pub(super) fn increment_topic_entry_count(&self, topic: &str, delta: u64) {
@@ -556,10 +548,7 @@ impl Walrus {
         }
 
         if let Ok(mut guard) = self.topic_entry_counts.write() {
-            *guard = counts
-                .into_iter()
-                .map(|(topic, count)| (topic, AtomicU64::new(count)))
-                .collect();
+            *guard = counts.into_iter().map(|(k, c)| (k, c.into())).collect();
         }
 
         Ok(())
