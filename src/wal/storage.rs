@@ -60,6 +60,7 @@ impl FdBackend {
 
 #[derive(Debug)]
 pub(crate) enum StorageImpl {
+    // mmap to be depricated in the future
     Mmap(MmapMut),
     Fd(FdBackend),
 }

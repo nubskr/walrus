@@ -743,3 +743,21 @@ fn exactly_once_delivery_guarantee() {
         );
     }
 }
+
+#[test]
+fn at_least_once_persists_tail_progress() {
+    let _guard = setup_test_env();
+    let mode = ReadConsistency::AtLeastOnce { persist_every: 5 };
+    let wal = Walrus::with_consistency(mode).unwrap();
+    for i in 0..20 {
+        wal.append_for_topic("tail", &[i]).unwrap();
+    }
+    for _ in 0..12 {
+        wal.read_next("tail", true).unwrap().unwrap();
+    }
+    drop(wal);
+
+    let wal = Walrus::with_consistency(mode).unwrap();
+    let resumed = wal.read_next("tail", true).unwrap().unwrap().data[0];
+    assert!((8..=12).contains(&resumed), "resumed at {resumed}");
+}

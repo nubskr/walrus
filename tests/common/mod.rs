@@ -92,14 +92,7 @@ pub fn sanitize_key(key: &str) -> String {
 
 #[allow(dead_code)]
 fn checksum64(data: &[u8]) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x00000100000001B3;
-    let mut hash = FNV_OFFSET;
-    for &b in data {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+    xxhash_rust::xxh3::xxh3_64(data)
 }
 
 pub struct TestEnv {
