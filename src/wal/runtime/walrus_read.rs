@@ -1,4 +1,5 @@
 use super::allocator::BlockStateTracker;
+use super::index::BLOCK_ID_FLAG;
 use super::reader::ColReaderInfo;
 use super::{ReadConsistency, Walrus};
 use crate::wal::block::{Block, Entry, Metadata};
@@ -22,7 +23,6 @@ use std::os::unix::io::AsRawFd;
 
 impl Walrus {
     pub fn read_next(&self, col_name: &str, checkpoint: bool) -> io::Result<Option<Entry>> {
-        const TAIL_FLAG: u64 = 1u64 << 63;
         let info_arc = if let Some(arc) = {
             let map = self.reader.data.read().map_err(|_| {
                 io::Error::new(io::ErrorKind::Other, "reader map read lock poisoned")
@@ -59,57 +59,16 @@ impl Walrus {
             info.cur_block_offset
         );
 
-        // Load persisted position (supports tail sentinel)
+        // Load persisted position
         let mut persisted_tail: Option<(u64 /*block_id*/, u64 /*offset*/)> = None;
         if !info.hydrated_from_index {
             if let Ok(idx_guard) = self.read_offset_index.read() {
                 if let Some(pos) = idx_guard.get(col_name) {
-                    if (pos.cur_block_idx & TAIL_FLAG) != 0 {
-                        let tail_block_id = pos.cur_block_idx & (!TAIL_FLAG);
-                        persisted_tail = Some((tail_block_id, pos.cur_block_offset));
-                        // sealed state is considered caught up
-                        info.cur_block_idx = info.chain.len();
-                        info.cur_block_offset = 0;
-                    } else {
-                        let mut ib = pos.cur_block_idx as usize;
-                        if ib > info.chain.len() {
-                            ib = info.chain.len();
-                        }
-                        info.cur_block_idx = ib;
-                        if ib < info.chain.len() {
-                            let used = info.chain[ib].used;
-                            info.cur_block_offset = pos.cur_block_offset.min(used);
-                        } else {
-                            info.cur_block_offset = 0;
-                        }
-                    }
-                    info.hydrated_from_index = true;
-                } else {
-                    // No persisted state present; mark hydrated to avoid re-checking every call
-                    info.hydrated_from_index = true;
+                    info.restore(pos);
                 }
+                // Mark hydrated even without a position, to avoid re-checking every call
+                info.hydrated_from_index = true;
             }
-        }
-
-        // If we have a persisted tail and some sealed blocks were recovered, fold into the last block
-        if let Some((tail_block_id, tail_off)) = persisted_tail {
-            if !info.chain.is_empty() {
-                if let Some(idx) = info
-                    .chain
-                    .iter()
-                    .enumerate()
-                    .find(|(_, b)| b.id == tail_block_id)
-                    .map(|(idx, _)| idx)
-                {
-                    let used = info.chain[idx].used;
-                    info.cur_block_idx = idx;
-                    info.cur_block_offset = tail_off.min(used);
-                } else {
-                    info.cur_block_idx = 0;
-                    info.cur_block_offset = 0;
-                }
-            }
-            persisted_tail = None;
         }
 
         // Important: release the per-column lock; we'll reacquire each iteration
@@ -148,7 +107,7 @@ impl Walrus {
                         if checkpoint {
                             info.cur_block_offset = new_off;
                             maybe_persist = if self.should_persist(&mut info, false) {
-                                Some((info.cur_block_idx as u64, new_off))
+                                Some((block.id | BLOCK_ID_FLAG, new_off))
                             } else {
                                 None
                             };
@@ -224,7 +183,7 @@ impl Walrus {
                                 if let Ok(mut idx_guard) = self.read_offset_index.write() {
                                     let _ = idx_guard.set(
                                         col_name.to_string(),
-                                        info.cur_block_idx as u64,
+                                        tail_block_id | BLOCK_ID_FLAG,
                                         info.cur_block_offset,
                                     );
                                 }
@@ -241,7 +200,7 @@ impl Walrus {
                                 if let Ok(mut idx_guard) = self.read_offset_index.write() {
                                     let _ = idx_guard.set(
                                         col_name.to_string(),
-                                        active_block.id | TAIL_FLAG,
+                                        active_block.id | BLOCK_ID_FLAG,
                                         0,
                                     );
                                 }
@@ -257,8 +216,11 @@ impl Walrus {
                 if checkpoint {
                     if self.should_persist(&mut info, true) {
                         if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                            let _ =
-                                idx_guard.set(col_name.to_string(), active_block.id | TAIL_FLAG, 0);
+                            let _ = idx_guard.set(
+                                col_name.to_string(),
+                                active_block.id | BLOCK_ID_FLAG,
+                                0,
+                            );
                         }
                     }
                 }
@@ -297,7 +259,7 @@ impl Walrus {
                             info.tail_block_id = active_block.id;
                             info.tail_offset = new_off;
                             maybe_persist = if self.should_persist(&mut info, false) {
-                                Some((tail_block_id | TAIL_FLAG, new_off))
+                                Some((tail_block_id | BLOCK_ID_FLAG, new_off))
                             } else {
                                 None
                             };
@@ -382,8 +344,6 @@ impl Walrus {
             is_tail: bool,
             chain_idx: Option<usize>,
         }
-
-        const TAIL_FLAG: u64 = 1u64 << 63;
 
         info!(
             "batch_read_for_topic: col_name={}, max_bytes={}, checkpoint={}, start_offset={:?}",
@@ -619,49 +579,12 @@ impl Walrus {
             })?;
 
             // Hydrate from index if needed
-            let mut persisted_tail_for_fold: Option<(u64, u64)> = None;
             if !info.hydrated_from_index {
                 if let Ok(idx_guard) = self.read_offset_index.read() {
                     if let Some(pos) = idx_guard.get(col_name) {
-                        if (pos.cur_block_idx & TAIL_FLAG) != 0 {
-                            let tail_bid = pos.cur_block_idx & (!TAIL_FLAG);
-                            info.tail_block_id = tail_bid;
-                            info.tail_offset = pos.cur_block_offset;
-                            info.cur_block_idx = info.chain.len();
-                            info.cur_block_offset = 0;
-                            persisted_tail_for_fold = Some((tail_bid, pos.cur_block_offset));
-                        } else {
-                            let mut ib = pos.cur_block_idx as usize;
-                            if ib > info.chain.len() {
-                                ib = info.chain.len();
-                            }
-                            info.cur_block_idx = ib;
-                            if ib < info.chain.len() {
-                                let used = info.chain[ib].used;
-                                info.cur_block_offset = pos.cur_block_offset.min(used);
-                            } else {
-                                info.cur_block_offset = 0;
-                            }
-                        }
-                        info.hydrated_from_index = true;
-                    } else {
-                        info.hydrated_from_index = true;
+                        info.restore(pos);
                     }
-                }
-            }
-
-            // Fold persisted tail into sealed blocks if possible
-            if let Some((tail_bid, tail_off)) = persisted_tail_for_fold {
-                if let Some(idx) = info
-                    .chain
-                    .iter()
-                    .enumerate()
-                    .find(|(_, b)| b.id == tail_bid)
-                    .map(|(idx, _)| idx)
-                {
-                    let used = info.chain[idx].used;
-                    info.cur_block_idx = idx;
-                    info.cur_block_offset = tail_off.min(used);
+                    info.hydrated_from_index = true;
                 }
             }
 
@@ -745,8 +668,8 @@ impl Walrus {
                                             };
                                             let meta2_res: Result<Metadata, _> =
                                                 archived2.deserialize(&mut rkyv::Infallible);
-                                            let meta2 = meta2_res
-                                                .expect("infallible metadata deserialize");
+                                            let meta2 =
+                                                meta2_res.expect("infallible metadata deserialize");
                                             let size2 = meta2.read_size;
                                             let required2 = (PREFIX_META_SIZE + size2) as u64;
                                             final_required = required1 + required2;
@@ -1108,7 +1031,7 @@ impl Walrus {
         if entries_parsed > 0 {
             enum PersistTarget {
                 Tail { blk_id: u64, off: u64 },
-                Sealed { idx: u64, off: u64 },
+                Sealed { blk_id: u64, off: u64 },
                 None,
             }
             let mut target = PersistTarget::None;
@@ -1149,7 +1072,7 @@ impl Walrus {
                         info.cur_block_offset = final_block_offset;
                         if should_persist_disk {
                             target = PersistTarget::Sealed {
-                                idx: final_block_idx as u64,
+                                blk_id: chain[final_block_idx].id,
                                 off: final_block_offset,
                             };
                         }
@@ -1179,12 +1102,14 @@ impl Walrus {
                 match target {
                     PersistTarget::Tail { blk_id, off } => {
                         if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                            let _ = idx_guard.set(col_name.to_string(), blk_id | TAIL_FLAG, off);
+                            let _ =
+                                idx_guard.set(col_name.to_string(), blk_id | BLOCK_ID_FLAG, off);
                         }
                     }
-                    PersistTarget::Sealed { idx, off } => {
+                    PersistTarget::Sealed { blk_id, off } => {
                         if let Ok(mut idx_guard) = self.read_offset_index.write() {
-                            let _ = idx_guard.set(col_name.to_string(), idx, off);
+                            let _ =
+                                idx_guard.set(col_name.to_string(), blk_id | BLOCK_ID_FLAG, off);
                         }
                     }
                     PersistTarget::None => {}

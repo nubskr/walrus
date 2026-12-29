@@ -1,4 +1,4 @@
-use crate::wal::block::Block;
+use crate::wal::block::{Block, block_id};
 use crate::wal::config::{DEFAULT_BLOCK_SIZE, MAX_ALLOC, MAX_FILE_SIZE, debug_print};
 use crate::wal::paths::WalPathManager;
 use crate::wal::storage::{SharedMmap, SharedMmapKeeper};
@@ -15,6 +15,10 @@ pub(super) struct BlockAllocator {
     lock: AtomicBool,
 }
 
+fn segment_block_id(file_path: &str, offset: u64) -> u64 {
+    block_id(file_path, offset).expect("segments are named by timestamp")
+}
+
 impl BlockAllocator {
     pub(super) fn new(paths: Arc<WalPathManager>) -> std::io::Result<Self> {
         let file1 = paths.create_new_file()?;
@@ -27,7 +31,7 @@ impl BlockAllocator {
         );
         Ok(BlockAllocator {
             next_block: UnsafeCell::new(Block {
-                id: 1,
+                id: segment_block_id(&file1, 0),
                 offset: 0,
                 limit: DEFAULT_BLOCK_SIZE,
                 used: 0,
@@ -60,6 +64,7 @@ impl BlockAllocator {
             debug_print!("[alloc] rolled over to new file: {}", data.file_path);
         }
 
+        data.id = segment_block_id(&data.file_path, data.offset);
         // set the cur block as locked
         BlockStateTracker::register_block(data.id as usize, &data.file_path);
         FileStateTracker::register_file_if_absent(&data.file_path);
@@ -67,7 +72,6 @@ impl BlockAllocator {
         FileStateTracker::set_block_locked(data.id as usize);
         let ret = data.clone();
         data.offset += DEFAULT_BLOCK_SIZE;
-        data.id += 1;
         self.unlock();
         debug_print!(
             "[alloc] handout: block_id={}, file={}, offset={}, limit={}",
@@ -114,6 +118,7 @@ impl BlockAllocator {
                 data.file_path
             );
         }
+        data.id = segment_block_id(&data.file_path, data.offset);
         let ret = Block {
             id: data.id,
             offset: data.offset,
@@ -128,7 +133,6 @@ impl BlockAllocator {
         FileStateTracker::add_block_to_file_state(&ret.file_path);
         FileStateTracker::set_block_locked(ret.id as usize);
         data.offset += alloc_size;
-        data.id += 1;
         self.unlock();
         debug_print!(
             "[alloc] handout(sized): block_id={}, file={}, offset={}, limit={}",
@@ -156,24 +160,6 @@ impl BlockAllocator {
 
     fn unlock(&self) {
         self.lock.store(false, Ordering::Release);
-    }
-
-    pub(super) unsafe fn fast_forward(&self, next_id: u64) {
-        self.lock();
-        let data = unsafe { &mut *self.next_block.get() };
-        if next_id > data.id {
-            let _diff = next_id - data.id;
-            data.id = next_id;
-            // Assume sequential blocks in current file
-            // This might be wrong if we spanned multiple files, but startup_chore
-            // should have handled file rollover by calling create_new_file?
-            // Actually startup_chore just scans.
-            // We need to ensure allocator points to a fresh location.
-            // If we just increment ID, offset remains 0 (in new file).
-            // This is fine! We want NEW blocks.
-            // We just want to avoid ID collision.
-        }
-        self.unlock();
     }
 }
 

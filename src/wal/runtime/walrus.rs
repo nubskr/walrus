@@ -1,4 +1,4 @@
-use crate::wal::block::{Block, Metadata};
+use crate::wal::block::{Block, Metadata, block_id};
 use crate::wal::config::{
     DEFAULT_BLOCK_SIZE, FsyncSchedule, MAX_FILE_SIZE, PREFIX_META_SIZE, debug_print,
 };
@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock};
 use super::WalIndex;
 use super::allocator::{BlockAllocator, BlockStateTracker, FileStateTracker, flush_check};
 use super::background::start_background_workers;
+use super::index::BLOCK_ID_FLAG;
 use super::reader::Reader;
 use super::topic_clean::{CleanMarkerStore, TopicCleanTracker};
 use super::writer::Writer;
@@ -273,12 +274,17 @@ impl Walrus {
             debug_print!("[recovery] scanning files: {}", files.len());
         }
 
-        // synthetic block ids btw
-        let mut next_block_id: usize = 1;
+        // Older versions persisted positions using ids counted up from 1 here
+        let mut old_block_id: u64 = 1;
+        let mut old_block_ids: HashMap<u64, u64> = HashMap::new();
         let mut seen_files = HashSet::new();
         let mut topic_block_entry_counts: HashMap<String, Vec<u64>> = HashMap::new();
 
         for file_path in files.iter() {
+            if block_id(file_path, 0).is_none() {
+                debug_print!("[recovery] not a WAL segment, skipping: {}", file_path);
+                continue;
+            }
             let mmap = match SharedMmapKeeper::get_mmap_arc(file_path) {
                 Ok(m) => m,
                 Err(e) => {
@@ -292,6 +298,9 @@ impl Walrus {
 
             let mut block_offset: u64 = 0;
             while block_offset + DEFAULT_BLOCK_SIZE <= MAX_FILE_SIZE {
+                let Some(id) = block_id(file_path, block_offset) else {
+                    break;
+                };
                 // heuristic: if first bytes are zero, assume no more blocks
                 let mut probe = [0u8; 8];
                 mmap.read(block_offset as usize, &mut probe);
@@ -308,7 +317,7 @@ impl Walrus {
                 let meta_len = (meta_buf[0] as usize) | ((meta_buf[1] as usize) << 8);
                 if meta_len == 0 || meta_len > PREFIX_META_SIZE - 2 {
                     block_offset += DEFAULT_BLOCK_SIZE;
-                    next_block_id += 1;
+                    old_block_id += 1;
                     continue;
                 }
                 let mut aligned = rkyv::AlignedVec::with_capacity(meta_len);
@@ -328,7 +337,7 @@ impl Walrus {
 
                 // scan entries to compute used
                 let block_stub = Block {
-                    id: next_block_id as u64,
+                    id,
                     offset: block_offset,
                     limit: DEFAULT_BLOCK_SIZE,
                     used: 0,
@@ -354,7 +363,7 @@ impl Walrus {
                 }
 
                 let block = Block {
-                    id: next_block_id as u64,
+                    id,
                     offset: block_offset,
                     limit: DEFAULT_BLOCK_SIZE,
                     used,
@@ -362,7 +371,8 @@ impl Walrus {
                     mmap: mmap.clone(),
                 };
                 // register and append
-                BlockStateTracker::register_block(next_block_id, file_path);
+                BlockStateTracker::register_block(id as usize, file_path);
+                old_block_ids.insert(old_block_id, id);
                 FileStateTracker::add_block_to_file_state(file_path);
                 if !col_name.is_empty() {
                     let _ = self.reader.append_block_to_chain(&col_name, block.clone());
@@ -378,11 +388,12 @@ impl Walrus {
                         col_name
                     );
                 }
-                next_block_id += 1;
+                old_block_id += 1;
                 block_offset += DEFAULT_BLOCK_SIZE;
             }
         }
 
+        self.migrate_read_positions(&old_block_ids)?;
         self.rebuild_topic_entry_counts_after_recovery(&topic_block_entry_counts)?;
 
         // hydrate index into memory and mark checkpointed blocks
@@ -395,17 +406,8 @@ impl Walrus {
                             Ok(v) => v,
                             Err(_) => continue,
                         };
-                        let mut ib = pos.cur_block_idx as usize;
-                        if ib > info.chain.len() {
-                            ib = info.chain.len();
-                        }
-                        info.cur_block_idx = ib;
-                        if ib < info.chain.len() {
-                            let used = info.chain[ib].used;
-                            info.cur_block_offset = pos.cur_block_offset.min(used);
-                        } else {
-                            info.cur_block_offset = 0;
-                        }
+                        info.restore(pos);
+                        let ib = info.cur_block_idx;
                         for i in 0..ib {
                             BlockStateTracker::set_checkpointed_true(info.chain[i].id as usize);
                         }
@@ -422,21 +424,41 @@ impl Walrus {
             flush_check(f);
         }
 
-        unsafe {
-            self.allocator.fast_forward(next_block_id as u64);
-        }
-
         Ok(())
     }
 }
 
 impl Walrus {
+    fn migrate_read_positions(&self, old_block_ids: &HashMap<u64, u64>) -> std::io::Result<()> {
+        let mut index = self.read_offset_index.write().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "read index lock poisoned")
+        })?;
+        let chains = self.reader.data.read().map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::Other, "reader map read lock poisoned")
+        })?;
+        index.migrate(|topic, pos| {
+            if pos.cur_block_idx & BLOCK_ID_FLAG != 0 {
+                let old_id = pos.cur_block_idx & !BLOCK_ID_FLAG;
+                // An unknown block replays the topic from the start, as before
+                return match old_block_ids.get(&old_id) {
+                    Some(id) => (*id, pos.cur_block_offset),
+                    None => (0, 0),
+                };
+            }
+            let Some(info) = chains.get(topic).and_then(|info| info.read().ok()) else {
+                return (0, 0);
+            };
+            match info.chain.get(pos.cur_block_idx as usize) {
+                Some(block) => (block.id, pos.cur_block_offset),
+                None => info.chain.last().map_or((0, 0), |b| (b.id, b.used)),
+            }
+        })
+    }
+
     fn rebuild_topic_entry_counts_after_recovery(
         &self,
         topic_block_entry_counts: &HashMap<String, Vec<u64>>,
     ) -> std::io::Result<()> {
-        const TAIL_FLAG: u64 = 1u64 << 63;
-
         fn count_entries_in_block_up_to(block: &Block, limit: u64) -> u64 {
             let limit = limit.min(block.used);
             let mut off: u64 = 0;
@@ -477,68 +499,13 @@ impl Walrus {
 
                 if let Some(idx_guard) = idx_guard.as_ref() {
                     if let Some(pos) = idx_guard.get(topic) {
-                        if (pos.cur_block_idx & TAIL_FLAG) != 0 {
-                            let tail_block_id = pos.cur_block_idx & (!TAIL_FLAG);
-                            if let Some(tail_idx) = info
-                                .chain
-                                .iter()
-                                .position(|b| b.id == tail_block_id)
-                            {
-                                // full blocks before tail_idx
-                                if let Some(per_block) = topic_block_entry_counts.get(topic) {
-                                    consumed_entries = consumed_entries.saturating_add(
-                                        per_block
-                                            .iter()
-                                            .take(tail_idx)
-                                            .copied()
-                                            .sum::<u64>(),
-                                    );
-                                }
-                                // partial within tail block
-                                if let Some(block) = info.chain.get(tail_idx) {
-                                    if pos.cur_block_offset >= block.used {
-                                        if let Some(per_block) = topic_block_entry_counts.get(topic)
-                                        {
-                                            consumed_entries = consumed_entries.saturating_add(
-                                                per_block.get(tail_idx).copied().unwrap_or(0),
-                                            );
-                                        }
-                                    } else {
-                                        consumed_entries = consumed_entries.saturating_add(
-                                            count_entries_in_block_up_to(
-                                                block,
-                                                pos.cur_block_offset,
-                                            ),
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            let block_idx = (pos.cur_block_idx as usize).min(info.chain.len());
-
-                            if let Some(per_block) = topic_block_entry_counts.get(topic) {
-                                consumed_entries = consumed_entries.saturating_add(
-                                    per_block
-                                        .iter()
-                                        .take(block_idx)
-                                        .copied()
-                                        .sum::<u64>(),
-                                );
-                            }
-
-                            if let Some(block) = info.chain.get(block_idx) {
-                                if pos.cur_block_offset >= block.used {
-                                    if let Some(per_block) = topic_block_entry_counts.get(topic) {
-                                        consumed_entries = consumed_entries.saturating_add(
-                                            per_block.get(block_idx).copied().unwrap_or(0),
-                                        );
-                                    }
-                                } else {
-                                    consumed_entries = consumed_entries.saturating_add(
-                                        count_entries_in_block_up_to(block, pos.cur_block_offset),
-                                    );
-                                }
-                            }
+                        let (block_idx, offset) = info.resolve(pos);
+                        if let Some(per_block) = topic_block_entry_counts.get(topic) {
+                            consumed_entries = per_block.iter().take(block_idx).sum();
+                        }
+                        if let Some(block) = info.chain.get(block_idx) {
+                            consumed_entries = consumed_entries
+                                .saturating_add(count_entries_in_block_up_to(block, offset));
                         }
                     }
                 }
