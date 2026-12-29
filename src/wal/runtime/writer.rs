@@ -80,7 +80,7 @@ impl Writer {
             FileStateTracker::set_block_unlocked(block.id as usize);
             let mut sealed = block.clone();
             sealed.used = *cur;
-            sealed.mmap.flush()?;
+            sealed.mmap()?.flush()?;
             let _ = self.reader.append_block_to_chain(&self.col, sealed);
             debug_print!("[writer] appended sealed block to chain: col={}", self.col);
             // switch to new block
@@ -112,7 +112,7 @@ impl Writer {
         match self.fsync_schedule {
             FsyncSchedule::SyncEach => {
                 // Immediate mmap flush, skip background flusher
-                block.mmap.flush()?;
+                block.mmap()?.flush()?;
                 debug_print!(
                     "[writer] immediate fsync: col={}, block_id={}",
                     self.col,
@@ -234,7 +234,7 @@ impl Writer {
                 FileStateTracker::set_block_unlocked(block.id as usize);
                 let mut sealed = block.clone();
                 sealed.used = planning_offset;
-                sealed.mmap.flush()?;
+                sealed.mmap()?.flush()?;
                 let _ = self.reader.append_block_to_chain(&self.col, sealed);
 
                 // Allocate new block
@@ -307,7 +307,7 @@ impl Writer {
                 let mut fsynced = HashSet::new();
                 for (w_blk, _, _) in write_plan[0..=(*data_idx)].iter() {
                     if fsynced.insert(w_blk.file_path.clone()) {
-                        let _ = w_blk.mmap.flush();
+                        let _ = w_blk.mmap().and_then(|m| m.flush());
                     }
                 }
 
@@ -323,7 +323,7 @@ impl Writer {
         let mut fsynced = HashSet::new();
         for (blk, _, _) in write_plan.iter() {
             if !fsynced.contains(&blk.file_path) {
-                blk.mmap.flush()?;
+                blk.mmap()?.flush()?;
                 fsynced.insert(blk.file_path.clone());
             }
         }
@@ -358,8 +358,13 @@ impl Writer {
             )
         })?;
         let mut buffers: Vec<Vec<u8>> = Vec::new();
+        // Keep the files open until the kernel is done with their fds
+        let handles = write_plan
+            .iter()
+            .map(|(blk, _, _)| blk.mmap())
+            .collect::<std::io::Result<Vec<_>>>()?;
 
-        for (blk, offset, data_idx) in write_plan.iter() {
+        for ((blk, offset, data_idx), mmap) in write_plan.iter().zip(&handles) {
             let data = batch[*data_idx];
             let next_block_start = blk.offset + blk.limit;
 
@@ -390,7 +395,7 @@ impl Writer {
             let file_offset = blk.offset + offset;
 
             // Get raw FD
-            let fd = if let Some(fd_backend) = blk.mmap.storage().as_fd() {
+            let fd = if let Some(fd_backend) = mmap.storage().as_fd() {
                 io_uring::types::Fd(fd_backend.file().as_raw_fd())
             } else {
                 // Rollback and fail
@@ -468,7 +473,7 @@ impl Writer {
                     let mut fsynced = HashSet::new();
                     for (blk, _, _) in write_plan.iter() {
                         if fsynced.insert(blk.file_path.clone()) {
-                            let _ = blk.mmap.flush();
+                            let _ = blk.mmap().and_then(|m| m.flush());
                         }
                     }
 
@@ -487,7 +492,7 @@ impl Writer {
                 let mut fsynced = HashSet::new();
                 for (blk, _, _) in write_plan.iter() {
                     if !fsynced.contains(&blk.file_path) {
-                        blk.mmap.flush()?;
+                        blk.mmap()?.flush()?;
                         fsynced.insert(blk.file_path.clone());
                     }
                 }
@@ -513,7 +518,7 @@ impl Writer {
                 let mut fsynced = HashSet::new();
                 for (blk, _, _) in write_plan.iter() {
                     if fsynced.insert(blk.file_path.clone()) {
-                        let _ = blk.mmap.flush();
+                        let _ = blk.mmap().and_then(|m| m.flush());
                     }
                 }
 

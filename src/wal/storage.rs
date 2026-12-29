@@ -210,24 +210,14 @@ impl SharedMmapKeeper {
         }
     }
 
-    // Fast path: many readers concurrently
-    fn get_mmap_arc_read(path: &str) -> Option<Arc<SharedMmap>> {
+    fn global() -> &'static RwLock<SharedMmapKeeper> {
         static MMAP_KEEPER: OnceLock<RwLock<SharedMmapKeeper>> = OnceLock::new();
-        let keeper_lock = MMAP_KEEPER.get_or_init(|| RwLock::new(SharedMmapKeeper::new()));
-        let keeper = keeper_lock.read().ok()?;
-        keeper.data.get(path).cloned()
+        MMAP_KEEPER.get_or_init(|| RwLock::new(SharedMmapKeeper::new()))
     }
 
     // Read-mostly accessor that escalates to write lock only on miss
     pub(crate) fn get_mmap_arc(path: &str) -> std::io::Result<Arc<SharedMmap>> {
-        if let Some(existing) = Self::get_mmap_arc_read(path) {
-            return Ok(existing);
-        }
-
-        static MMAP_KEEPER: OnceLock<RwLock<SharedMmapKeeper>> = OnceLock::new();
-        let keeper_lock = MMAP_KEEPER.get_or_init(|| RwLock::new(SharedMmapKeeper::new()));
-
-        // Double-check with a fresh read lock to avoid unnecessary write lock
+        let keeper_lock = Self::global();
         {
             let keeper = keeper_lock.read().map_err(|_| {
                 std::io::Error::new(std::io::ErrorKind::Other, "mmap keeper read lock poisoned")
@@ -247,6 +237,13 @@ impl SharedMmapKeeper {
         let arc = SharedMmap::new(path)?;
         keeper.data.insert(path.to_string(), arc.clone());
         Ok(arc)
+    }
+
+    // Close a deleted file. In-flight reads finish on the handle they hold.
+    pub(crate) fn release(path: &str) {
+        if let Ok(mut keeper) = Self::global().write() {
+            keeper.data.remove(path);
+        }
     }
 }
 

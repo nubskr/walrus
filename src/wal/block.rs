@@ -2,7 +2,7 @@ use crate::wal::config::{PREFIX_META_SIZE, checksum64, debug_print};
 use crate::wal::storage::SharedMmap;
 use rkyv::Deserialize as _;
 use rkyv_derive::{Archive, Deserialize, Serialize};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -25,10 +25,21 @@ pub struct Block {
     pub(crate) limit: u64,
     pub(crate) used: u64,
     pub(crate) file_path: String,
-    pub(crate) mmap: Arc<SharedMmap>,
+    // Weak so that sealed blocks kept in reader chains don't hold a reclaimed
+    // file open. `SharedMmapKeeper` owns the handle.
+    pub(crate) mmap: Weak<SharedMmap>,
 }
 
 impl Block {
+    pub(crate) fn mmap(&self) -> std::io::Result<Arc<SharedMmap>> {
+        self.mmap.upgrade().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("WAL file {} has been reclaimed", self.file_path),
+            )
+        })
+    }
+
     pub(crate) fn write(
         &self,
         in_block_offset: u64,
@@ -73,14 +84,15 @@ impl Block {
         combined.extend_from_slice(data);
 
         let file_offset = self.offset + in_block_offset;
-        self.mmap.write(file_offset as usize, &combined);
+        self.mmap()?.write(file_offset as usize, &combined);
         Ok(())
     }
 
     pub(crate) fn read(&self, in_block_offset: u64) -> std::io::Result<(Entry, usize)> {
         let mut meta_buffer = vec![0; PREFIX_META_SIZE];
         let file_offset = self.offset + in_block_offset;
-        self.mmap.read(file_offset as usize, &mut meta_buffer);
+        let mmap = self.mmap()?;
+        mmap.read(file_offset as usize, &mut meta_buffer);
 
         // Read the actual metadata length from first 2 bytes
         let meta_len = (meta_buffer[0] as usize) | ((meta_buffer[1] as usize) << 8);
@@ -111,7 +123,7 @@ impl Block {
         // Read the actual data
         let new_offset = file_offset + PREFIX_META_SIZE as u64;
         let mut ret_buffer = vec![0; actual_entry_size];
-        self.mmap.read(new_offset as usize, &mut ret_buffer);
+        mmap.read(new_offset as usize, &mut ret_buffer);
 
         // Verify checksum
         let expected = meta.checksum;
@@ -141,7 +153,7 @@ impl Block {
         }
         let zeros = vec![0u8; len];
         let file_offset = self.offset + in_block_offset;
-        self.mmap.write(file_offset as usize, &zeros);
+        self.mmap()?.write(file_offset as usize, &zeros);
         Ok(())
     }
 }

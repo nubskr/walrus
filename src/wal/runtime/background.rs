@@ -1,5 +1,5 @@
 use crate::wal::config::{FsyncSchedule, debug_print};
-use crate::wal::storage::{StorageImpl, open_storage_for_path};
+use crate::wal::storage::{SharedMmapKeeper, StorageImpl, open_storage_for_path};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -184,7 +184,10 @@ pub(super) fn start_background_workers(fsync_schedule: FsyncSchedule) -> Arc<mps
                     // Perform batched deletions now that mmaps/fds are dropped
                     for path in delete_pending.drain() {
                         match fs::remove_file(&path) {
-                            Ok(_) => debug_print!("[reclaim] deleted file {}", path),
+                            Ok(_) => {
+                                SharedMmapKeeper::release(&path);
+                                debug_print!("[reclaim] deleted file {}", path)
+                            }
                             Err(e) => {
                                 debug_print!("[reclaim] delete failed for {}: {}", path, e)
                             }
