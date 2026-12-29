@@ -1,7 +1,10 @@
-use crate::wal::config::{PREFIX_META_SIZE, checksum64, debug_print};
+use crate::wal::config::{
+    BLOCKS_PER_FILE, DEFAULT_BLOCK_SIZE, PREFIX_META_SIZE, checksum64, debug_print,
+};
 use crate::wal::storage::SharedMmap;
 use rkyv::Deserialize as _;
 use rkyv_derive::{Archive, Deserialize, Serialize};
+use std::path::Path;
 use std::sync::Arc;
 
 #[derive(Clone, Debug)]
@@ -26,6 +29,17 @@ pub struct Block {
     pub(crate) used: u64,
     pub(crate) file_path: String,
     pub(crate) mmap: Arc<SharedMmap>,
+}
+
+/// Id of the block at `offset` in the segment at `file_path`, or `None` if the
+/// file name isn't a segment's millisecond timestamp.
+///
+/// Derived from where the block lives, so it is the same after a restart, does
+/// not depend on which older segments still exist, and is unique across WALs in
+/// a process. Ids grow in allocation order.
+pub(crate) fn block_id(file_path: &str, offset: u64) -> Option<u64> {
+    let millis: u64 = Path::new(file_path).file_name()?.to_str()?.parse().ok()?;
+    Some(millis.checked_mul(BLOCKS_PER_FILE)? + offset / DEFAULT_BLOCK_SIZE)
 }
 
 impl Block {

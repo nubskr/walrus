@@ -1,3 +1,4 @@
+use super::index::{BLOCK_ID_FLAG, BlockPos};
 use crate::wal::block::Block;
 use crate::wal::config::debug_print;
 use std::collections::HashMap;
@@ -16,6 +17,25 @@ pub(super) struct ColReaderInfo {
     pub(super) reads_since_persist: u32,
     // Ensure we only hydrate from persisted index once per process per column
     pub(super) hydrated_from_index: bool,
+}
+
+impl ColReaderInfo {
+    /// Chain index and offset of a persisted position. If its block is gone, it
+    /// was read in full and reclaimed, so resume at the next block.
+    pub(super) fn resolve(&self, pos: &BlockPos) -> (usize, u64) {
+        let id = pos.cur_block_idx & !BLOCK_ID_FLAG;
+        if let Some(idx) = self.chain.iter().position(|b| b.id == id) {
+            return (idx, pos.cur_block_offset.min(self.chain[idx].used));
+        }
+        let next = self.chain.iter().position(|b| b.id > id);
+        (next.unwrap_or(self.chain.len()), 0)
+    }
+
+    pub(super) fn restore(&mut self, pos: &BlockPos) {
+        (self.cur_block_idx, self.cur_block_offset) = self.resolve(pos);
+        self.tail_block_id = pos.cur_block_idx & !BLOCK_ID_FLAG;
+        self.tail_offset = pos.cur_block_offset;
+    }
 }
 
 pub(super) struct Reader {
