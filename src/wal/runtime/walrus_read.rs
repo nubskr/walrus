@@ -498,7 +498,7 @@ impl Walrus {
                     }
 
                     // Read header
-                    blk.mmap
+                    blk.mmap()?
                         .read((blk.offset + scan_pos) as usize, &mut meta_buf);
                     let meta_len = (meta_buf[0] as usize) | ((meta_buf[1] as usize) << 8);
                     if meta_len == 0 || meta_len > PREFIX_META_SIZE - 2 {
@@ -708,7 +708,7 @@ impl Walrus {
                 if should_peek && cur_off + (PREFIX_META_SIZE as u64) <= block.used {
                     let mut meta_buf = [0u8; PREFIX_META_SIZE];
                     block
-                        .mmap
+                        .mmap()?
                         .read((block.offset + cur_off) as usize, &mut meta_buf);
                     let meta_len = (meta_buf[0] as usize) | ((meta_buf[1] as usize) << 8);
                     if meta_len > 0 && meta_len <= PREFIX_META_SIZE - 2 {
@@ -730,7 +730,7 @@ impl Walrus {
                                     let offset2 = cur_off + required1;
                                     if offset2 + (PREFIX_META_SIZE as u64) <= block.used {
                                         let mut meta_buf2 = [0u8; PREFIX_META_SIZE];
-                                        block.mmap.read(
+                                        block.mmap()?.read(
                                             (block.offset + offset2) as usize,
                                             &mut meta_buf2,
                                         );
@@ -806,7 +806,7 @@ impl Walrus {
                             break;
                         }
                         active_block
-                            .mmap
+                            .mmap()?
                             .read((active_block.offset + scan_pos) as usize, &mut meta_buf);
                         let meta_len = (meta_buf[0] as usize) | ((meta_buf[1] as usize) << 8);
                         if meta_len == 0 || meta_len > PREFIX_META_SIZE - 2 {
@@ -887,6 +887,11 @@ impl Walrus {
                 // io_uring is available, use it
                 let mut temp_buffers: Vec<Vec<u8>> = vec![Vec::new(); plan.len()];
                 let mut expected_sizes: Vec<usize> = vec![0; plan.len()];
+                // Keep the files open until the kernel is done with their fds
+                let handles = plan
+                    .iter()
+                    .map(|read_plan| read_plan.blk.mmap())
+                    .collect::<io::Result<Vec<_>>>()?;
 
                 for (plan_idx, read_plan) in plan.iter().enumerate() {
                     let size = (read_plan.end - read_plan.start) as usize;
@@ -894,7 +899,7 @@ impl Walrus {
                     let mut buffer = vec![0u8; size];
                     let file_offset = (read_plan.blk.offset + read_plan.start) as usize;
 
-                    let fd = if let Some(fd_backend) = read_plan.blk.mmap.storage().as_fd() {
+                    let fd = if let Some(fd_backend) = handles[plan_idx].storage().as_fd() {
                         io_uring::types::Fd(fd_backend.file().as_raw_fd())
                     } else {
                         return Err(io::Error::new(
@@ -954,10 +959,10 @@ impl Walrus {
                         let size = (read_plan.end - read_plan.start) as usize;
                         let mut buffer = vec![0u8; size];
                         let file_offset = (read_plan.blk.offset + read_plan.start) as usize;
-                        read_plan.blk.mmap.read(file_offset, &mut buffer);
-                        buffer
+                        read_plan.blk.mmap()?.read(file_offset, &mut buffer);
+                        Ok(buffer)
                     })
-                    .collect()
+                    .collect::<io::Result<_>>()?
             }
         } else {
             plan.iter()
@@ -965,10 +970,10 @@ impl Walrus {
                     let size = (read_plan.end - read_plan.start) as usize;
                     let mut buffer = vec![0u8; size];
                     let file_offset = (read_plan.blk.offset + read_plan.start) as usize;
-                    read_plan.blk.mmap.read(file_offset, &mut buffer);
-                    buffer
+                    read_plan.blk.mmap()?.read(file_offset, &mut buffer);
+                    Ok(buffer)
                 })
-                .collect()
+                .collect::<io::Result<_>>()?
         };
 
         #[cfg(not(target_os = "linux"))]
@@ -978,10 +983,10 @@ impl Walrus {
                 let size = (read_plan.end - read_plan.start) as usize;
                 let mut buffer = vec![0u8; size];
                 let file_offset = (read_plan.blk.offset + read_plan.start) as usize;
-                read_plan.blk.mmap.read(file_offset, &mut buffer);
-                buffer
+                read_plan.blk.mmap()?.read(file_offset, &mut buffer);
+                Ok(buffer)
             })
-            .collect();
+            .collect::<io::Result<_>>()?;
 
         // 4) Parse entries from buffers in plan order
         let mut entries = Vec::new();

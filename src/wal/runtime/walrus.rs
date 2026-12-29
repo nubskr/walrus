@@ -333,7 +333,7 @@ impl Walrus {
                     limit: DEFAULT_BLOCK_SIZE,
                     used: 0,
                     file_path: file_path.clone(),
-                    mmap: mmap.clone(),
+                    mmap: Arc::downgrade(&mmap),
                 };
                 let mut in_block_off: u64 = 0;
                 loop {
@@ -359,7 +359,7 @@ impl Walrus {
                     limit: DEFAULT_BLOCK_SIZE,
                     used,
                     file_path: file_path.clone(),
-                    mmap: mmap.clone(),
+                    mmap: Arc::downgrade(&mmap),
                 };
                 // register and append
                 BlockStateTracker::register_block(next_block_id, file_path);
